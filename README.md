@@ -50,13 +50,14 @@ committed — back it up if you intend to publish updates.
 WearTube talks to YouTube's InnerTube endpoints directly and plays streams with
 Media3/ExoPlayer. Two details do most of the heavy lifting:
 
-- **Pinned player client.** Current client versions return SABR responses with no
-  stream URLs at all. The app pins known-good versions and falls back across
-  several clients.
-- **Per-URL byte budgets.** A googlevideo URL serves roughly 0.5–2MB in total and
-  then refuses everything, regardless of how small each range is. The app tracks
-  a budget per URL, prefetches a replacement before it runs out, and swaps
-  transparently underneath ExoPlayer, so a refusal never reaches the decoder.
+- **A client that needs no PO token.** YouTube cuts off stream URLs from most
+  player clients after about 1MB unless the request carries an attestation token
+  that only official apps and browsers can produce. The app uses a client that
+  is not subject to this. YouTube changes these rules often, so this is the first
+  thing to check if playback starts failing with 403s.
+- **Stable stream URIs.** ExoPlayer is given an internal URI for each track, so
+  an expired URL can be replaced underneath it. URLs are otherwise reused,
+  because requesting new ones repeatedly gets a network rate limited.
 
 ## Notes
 

@@ -10,3 +10,4 @@ keystore.properties
 .idea/
 captures/
 tools/*.log
+gradle/

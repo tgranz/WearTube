@@ -129,6 +129,11 @@ object PlayerController {
 
         override fun onPlayerError(error: PlaybackException) {
             val v = _nowPlaying.value ?: return
+            if (StreamUrls.looksRateLimited()) {
+                _error.value = "YouTube is rate-limiting this network. Try again later."
+                player?.pause()
+                return
+            }
             if (recoveries >= MAX_RECOVERIES) {
                 // Prefer the reason we actually diagnosed. ExoPlayer wraps our
                 // PlaybackBlockedException several layers deep and its own
@@ -138,10 +143,8 @@ object PlayerController {
             }
             recoveries++
             // Recoveries 1-2 re-resolve with the SAME client (fresh URLs — the usual
-            // cause is URL expiry/rotation). Only a third failure rotates clients, and
-            // that is a last resort: on Android hardware, IOS-issued googlevideo URLs
-            // 403 on every chunk (fingerprint coherence), so rotating away from ANDROID
-            // turns a transient stall into permanent failure. Measured 2026-08-18.
+            // cause is URL expiry). A third failure moves to the next client, if
+            // InnerTube.playerClients has one.
             val current = _bundle.value?.clientIndex ?: 0
             val fromClient = if (recoveries >= 3) current + 1 else current
             val resumeAt = player?.currentPosition ?: 0L
@@ -178,7 +181,6 @@ object PlayerController {
         }
         recoveries = 0
         downshifts = 0
-        StreamUrls.forget(video.id)
         _error.value = null
         _isLoading.value = true
         _nowPlaying.value = video
@@ -190,6 +192,11 @@ object PlayerController {
         scope.launch {
             withContext(Dispatchers.IO) { Store.addHistory(video) }
             try {
+                if (StreamUrls.looksRateLimited()) {
+                    throw com.wateruse.weartube.data.PlaybackBlockedException(
+                        "YouTube is rate-limiting this network. Try again later."
+                    )
+                }
                 val bundle = StreamResolver.resolve(video.id)
                 _bundle.value = bundle
                 val sel = StreamResolver.choose(bundle, Settings.preferredHeight, Settings.audioOnly)
@@ -222,7 +229,6 @@ object PlayerController {
     private fun prepareAndPlay(video: Video, bundle: StreamBundle, sel: StreamChoice, positionMs: Long) {
         val p = player ?: return
         _choice.value = sel
-        RangedDataSource.streamUserAgent = bundle.streamUa.ifEmpty { RangedDataSource.streamUserAgent }
         val meta = MediaMetadata.Builder()
             .setTitle(bundle.title.ifEmpty { video.title })
             .setArtist(bundle.channel.ifEmpty { video.channel })
@@ -238,21 +244,10 @@ object PlayerController {
     }
 
     /**
-     * Feed ExoPlayer STABLE wt:// URIs rather than googlevideo URLs.
-     *
-     * A googlevideo URL is spent after ~0.5-2MB and must be re-issued; if the
-     * MediaItem held the raw URL there would be nothing to swap it for mid-play.
-     * RangedDataSource resolves wt:// per read and rotates underneath (StreamUrls).
-     */
-    /**
      * Steps quality down when the stream cannot be sustained.
      *
-     * A googlevideo URL yields only a few hundred KB before refusing, and fresh
-     * URLs can only be requested every few seconds without tripping bot checks.
-     * That puts a hard ceiling on deliverable bitrate: measured on the Ultra 2,
-     * 480p (~150KB/s) needs a new URL roughly every 1.5s against a 4s floor, so it
-     * buffers forever — position frozen, dozens of rotations, no recovery. 360p and
-     * below fit comfortably. Rather than let the user pick a setting that bricks
+     * A connection that cannot carry the chosen rendition buffers forever with the
+     * position frozen. Rather than let the user pick a setting that bricks
      * playback, detect the stall and drop a rung.
      */
     private fun startStallWatchdog(video: Video) {
@@ -269,6 +264,11 @@ object PlayerController {
                     if (stuckSince == 0L) stuckSince = System.currentTimeMillis()
                     if (System.currentTimeMillis() - stuckSince >= 12_000) {
                         stuckSince = 0L
+                        if (StreamUrls.looksRateLimited()) {
+                            _error.value = "YouTube is rate-limiting this network. Try again later."
+                            player?.pause()
+                            return@launch
+                        }
                         if (!downshift(video)) {
                             _error.value =
                                 if (StreamUrls.looksRateLimited())
@@ -316,6 +316,10 @@ object PlayerController {
         return true
     }
 
+    /**
+     * Feed ExoPlayer STABLE wt:// URIs rather than googlevideo URLs, so that an
+     * expired URL can be replaced mid-play (see StreamUrls).
+     */
     private fun buildSource(sel: StreamChoice, meta: MediaMetadata, videoId: String): MediaSource {
         val factory = ProgressiveMediaSource.Factory(RangedDataSource.Factory())
         fun item(uri: String) = MediaItem.Builder().setUri(uri).setMediaMetadata(meta).build()

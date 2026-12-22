@@ -12,13 +12,13 @@ import java.util.Locale
 /**
  * Raw InnerTube (youtubei/v1) transport.
  *
- * Client selection rules (hard-won on WristTube + re-measured here 2026-08-18):
- *  - player: OLD PINNED client versions only. Current versions get SABR responses
- *    that withhold every stream URL (ANDROID 20.50+/21.x -> 0/25 URLs; 20.10.38 -> 25/25).
- *  - ANDROID 20.10.38 comes FIRST on this platform: googlevideo enforces per-video
- *    that the transport looks like the claimed client, so claiming IOS from Android's
- *    TLS stack gets 403s on enforced videos (measured: same URL+headers 206 via curl,
- *    403 in-app; dQw4w9WgXcQ grandfathered, n61ULEU7CO0 enforced).
+ * Client selection rules:
+ *  - player: only a client whose URLs need no PO token. This app cannot mint one, and
+ *    without it googlevideo cuts a URL off with 403 after roughly 1MB. Measured
+ *    2026-12-22: IOS 20.10.4, ANDROID 20.10.38 and VISIONOS 1.02 are all cut off,
+ *    IOS 21.32.4 returns no URLs, IOS_PRODUCER serves whole files.
+ *  - Before adding a fallback client, check that it can download a whole file, not
+ *    just that it returns URLs.
  *  - The stream request User-Agent must match the client that issued the URLs.
  *  - search/browse/next: WEB client. The player request stays anonymous, always.
  */
@@ -30,10 +30,10 @@ object InnerTube {
     data class PlayerClient(val name: String, val version: String, val headerId: String, val ua: String)
 
     val playerClients = listOf(
-        PlayerClient("IOS", "20.10.4", "5", iosUserAgent("20.10.4")),
-        PlayerClient("IOS", "21.32.4", "5", iosUserAgent("21.32.4")),
-        // Last resort: ANDROID URLs need a PO token and 403 after ~1MB (~30s of playback).
-        PlayerClient("ANDROID", "20.10.38", "3", "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"),
+        PlayerClient(
+            "IOS_PRODUCER", "0.147.945", "92",
+            "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        ),
     )
 
     private const val WEB_VERSION = "2.20250612.01.00"
@@ -42,9 +42,6 @@ object InnerTube {
 
     private fun hl(): String = Locale.getDefault().language.ifBlank { "en" }
     private fun gl(): String = Locale.getDefault().country.ifBlank { "US" }
-
-    fun iosUserAgent(version: String) =
-        "com.google.ios.youtube/$version (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 
     private fun webContext(): JSONObject = JSONObject().put(
         "client", JSONObject()
@@ -63,16 +60,10 @@ object InnerTube {
             .put("hl", hl())
             .put("gl", gl())
             .put("userAgent", client.ua)
-        if (client.name == "IOS") {
-            c.put("deviceMake", "Apple")
-                .put("deviceModel", "iPhone16,2")
-                .put("osName", "iPhone")
-                .put("osVersion", "18.3.2.22D82")
-        } else {
-            c.put("osName", "Android")
-                .put("osVersion", "14")
-                .put("androidSdkVersion", 34)
-        }
+            .put("deviceMake", "Apple")
+            .put("deviceModel", "iPhone16,2")
+            .put("osName", "iPhone")
+            .put("osVersion", "18.3.2.22D82")
         return JSONObject().put("client", c)
     }
 
@@ -96,6 +87,9 @@ object InnerTube {
                 .header("X-YouTube-Client-Version", client.version)
         }
         Net.client.newCall(builder.build()).execute().use { resp ->
+            if (resp.code == 429) {
+                throw PlaybackBlockedException("YouTube is rate-limiting this network. Try again later.")
+            }
             if (!resp.isSuccessful) throw IOException("$endpoint HTTP ${resp.code}")
             return JSONObject(resp.body!!.string())
         }

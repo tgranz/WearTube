@@ -8,30 +8,25 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
-import com.wateruse.weartube.data.InnerTube
 import com.wateruse.weartube.data.Net
+import com.wateruse.weartube.data.PlaybackBlockedException
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.io.InputStream
 
 /**
- * DataSource for googlevideo streams, with per-URL budget rotation.
+ * DataSource for googlevideo streams.
  *
- * googlevideo rules, all measured (WristTube, then re-measured here):
+ * googlevideo rules:
  *  - Every request must carry a bounded Range. No Range, or an open-ended
  *    `bytes=N-`, is refused outright.
- *  - Each URL serves only ~0.5-2MB in total before answering 403 to everything.
- *    That budget is per URL, NOT per request, so shrinking ranges does not help
- *    (proven here: refusals continued all the way down to a 32KB floor). The URL
- *    must be re-issued from the player API — see [StreamUrls].
  *  - The stream User-Agent must match the InnerTube client that issued the URL.
  *
  * ExoPlayer is fed a stable `wt://stream/<id>/<kind>/<height>` URI so the media
- * item never holds a URL that can go stale; the real URL is resolved per read
- * and swapped underneath. A refusal is handled here by rotating and retrying —
- * ExoPlayer only ever sees an error once rotation itself has genuinely failed,
- * because a surfaced error tears down the track.
+ * item never holds a URL that can go stale; the real URL is looked up per chunk
+ * (see [StreamUrls]). A refused URL is replaced here once, because a surfaced
+ * error tears down the track.
  */
 @OptIn(UnstableApi::class)
 class RangedDataSource : BaseDataSource(/* isNetwork = */ true) {
@@ -42,15 +37,7 @@ class RangedDataSource : BaseDataSource(/* isNetwork = */ true) {
 
     companion object {
         private const val READ_SIZE = 256L shl 10
-        private const val MIN_READ = 64L shl 10
         private const val MAX_ATTEMPTS = 5
-
-        /**
-         * UA for stream requests; must match the InnerTube client that issued the
-         * current URLs (googlevideo cross-checks). Set per resolved bundle.
-         */
-        @Volatile
-        var streamUserAgent: String = InnerTube.playerClients.first().ua
     }
 
     private var spec: DataSpec? = null
@@ -96,10 +83,6 @@ class RangedDataSource : BaseDataSource(/* isNetwork = */ true) {
         return if (limit == C.LENGTH_UNSET.toLong()) C.LENGTH_UNSET.toLong() else limit - dataSpec.position
     }
 
-    /** Current URL for this track, rotating first if the budget is spent. */
-    private fun resolveUrl(want: Long): String? =
-        directUrl ?: StreamUrls.urlForRead(videoId, kind, height, want)
-
     private fun openChunk() {
         closeStream()
         val dataSpec = spec ?: throw IOException("not opened")
@@ -109,19 +92,19 @@ class RangedDataSource : BaseDataSource(/* isNetwork = */ true) {
             else -> Long.MAX_VALUE
         }
 
+        val end = minOf(position + READ_SIZE, hardEnd) - 1
+        if (end < position) { chunkRemaining = 0; return }
+
+        var target = directUrl?.let { StreamUrls.Target(it, "") }
+            ?: StreamUrls.current(videoId, kind, height)
+            ?: throw IOException("no stream URL available")
+        var replaced = false
         var attempt = 0
         while (true) {
-            val want = minOf(READ_SIZE, maxOf(MIN_READ, READ_SIZE))
-            val end = minOf(position + want, hardEnd) - 1
-            if (end < position) { chunkRemaining = 0; return }
-
-            val url = resolveUrl(end - position + 1)
-                ?: throw IOException("no stream URL available")
-
             val req = Request.Builder()
-                .url(url)
+                .url(target.url)
                 .header("Range", "bytes=$position-$end")
-                .header("User-Agent", streamUserAgent)
+                .header("User-Agent", target.userAgent)
                 .header("Accept", "*/*")
                 .build()
 
@@ -142,27 +125,18 @@ class RangedDataSource : BaseDataSource(/* isNetwork = */ true) {
             val code = resp.code
             resp.close()
             attempt++
-            // 403 = this URL is spent. Rotate and retry; only give up (and let
-            // ExoPlayer tear the track down) once rotation itself stops working.
-            if (code == 403 && attempt < MAX_ATTEMPTS) {
-                val freshlyRotated = StreamUrls.bytesServedOnCurrentUrl(videoId, kind, height) == 0L
-                val rotated = StreamUrls.onRefused(videoId, kind, height)
-                android.util.Log.i(
-                    "WTStream",
-                    "403 on $kind ${height}p, rotated=$rotated fresh=$freshlyRotated (attempt $attempt)"
-                )
-                if (freshlyRotated) {
-                    // A URL that refuses before serving a single byte is the
-                    // rate-limit signature; rotating again just burns player calls.
-                    StreamUrls.noteRateLimited()
-                    if (StreamUrls.looksRateLimited()) {
-                        throw com.wateruse.weartube.data.PlaybackBlockedException(
-                            "YouTube is rate-limiting this network. Try again in a while."
-                        )
-                    }
+            if (code == 429) {
+                StreamUrls.markRateLimited()
+                throw PlaybackBlockedException("YouTube is rate-limiting this network. Try again later.")
+            }
+            // usually expiry, or the watch changed IP address since the URL was issued
+            if (code == 403 && directUrl == null && !replaced) {
+                val next = StreamUrls.replacement(videoId, kind, height, refused = target.url)
+                if (next != null) {
+                    target = next
+                    replaced = true
+                    continue
                 }
-                if (!rotated) Thread.sleep(backoffMs(attempt))
-                continue
             }
             if (attempt < MAX_ATTEMPTS && code >= 500) {
                 Thread.sleep(backoffMs(attempt))
@@ -217,7 +191,6 @@ class RangedDataSource : BaseDataSource(/* isNetwork = */ true) {
         }
         position += n
         chunkRemaining -= n
-        if (directUrl == null) StreamUrls.onRead(videoId, kind, height, n.toLong())
         bytesTransferred(n)
         return n
     }

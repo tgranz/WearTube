@@ -13,10 +13,11 @@ import java.util.Locale
 /**
  * Turns a videoId into playable stream URLs.
  *
- * Rules carried over from WristTube (all measured, don't relitigate):
- *  - iOS client pinned to 20.10.4 first; newest client versions withhold URLs (SABR).
+ * Rules:
+ *  - Client choice is explained on InnerTube.playerClients.
  *  - H.264 (avc1) video + AAC (mp4a) audio only.
- *  - Muxed itag 18 (360p) is the cheapest reliable rendition; prefer it for Auto.
+ *  - Muxed itag 18 (360p) is preferred for Auto when a client offers it (IOS_PRODUCER
+ *    does not, so Auto plays the 360p adaptive pair).
  *  - Audio language: device language -> audioIsDefault -> lowest bitrate. Formats
  *    without audioTrack fall through to lowest bitrate.
  *  - The player request stays anonymous. Never attach cookies or auth.
@@ -83,6 +84,8 @@ object StreamResolver {
                 job.complete(bundle)
                 return@withContext bundle
             } catch (e: PlaybackBlockedException) {
+                StreamUrls.markRateLimited()
+                job.completeExceptionally(e)
                 throw e
             } catch (e: Exception) {
                 lastReason = e.message ?: "Request failed"
