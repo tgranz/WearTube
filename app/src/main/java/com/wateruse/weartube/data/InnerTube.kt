@@ -30,9 +30,10 @@ object InnerTube {
     data class PlayerClient(val name: String, val version: String, val headerId: String, val ua: String)
 
     val playerClients = listOf(
-        PlayerClient("ANDROID", "20.10.38", "3", "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"),
         PlayerClient("IOS", "20.10.4", "5", iosUserAgent("20.10.4")),
         PlayerClient("IOS", "21.32.4", "5", iosUserAgent("21.32.4")),
+        // Last resort: ANDROID URLs need a PO token and 403 after ~1MB (~30s of playback).
+        PlayerClient("ANDROID", "20.10.38", "3", "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"),
     )
 
     private const val WEB_VERSION = "2.20250612.01.00"
